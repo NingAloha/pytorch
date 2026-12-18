@@ -3240,6 +3240,131 @@ class TestConvolutionNNDevice(NNTestCase):
             with torch.backends.cudnn.flags(enabled=False):
                 _test_module_empty_input(self, mod, inp, check_size=False)
 
+    def test_conv_empty_dtype_mismatch(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209294
+        # Empty-input convolutions (N == 0 or C_in == 0) must reject mismatched
+        # input/weight/bias dtypes in eager forward and backward.
+        dtype_pairs = [
+            (torch.float32, torch.bfloat16),
+            (torch.bfloat16, torch.float32),
+            (torch.float32, torch.float16),
+            (torch.float16, torch.float32),
+        ]
+        if self.device_type != "mps":
+            dtype_pairs.append((torch.float32, torch.float64))
+        conv_cases = [
+            (F.conv1d, (0, 2, 3), (1, 2, 3)),
+            (F.conv1d, (2, 0, 3), (1, 0, 3)),
+            (F.conv2d, (0, 2, 3, 3), (1, 2, 3, 3)),
+            (F.conv2d, (2, 0, 3, 3), (1, 0, 3, 3)),
+            (F.conv3d, (0, 2, 3, 3, 3), (1, 2, 3, 3, 3)),
+            (F.conv3d, (2, 0, 3, 3, 3), (1, 0, 3, 3, 3)),
+            (F.conv_transpose1d, (0, 2, 3), (2, 1, 3)),
+            (F.conv_transpose2d, (0, 2, 3, 3), (2, 1, 3, 3)),
+            (F.conv_transpose3d, (0, 2, 3, 3, 3), (2, 1, 3, 3, 3)),
+        ]
+        for conv_fn, x_shape, w_shape in conv_cases:
+            for in_dtype, param_dtype in dtype_pairs:
+                x = torch.randn(x_shape, device=device, dtype=in_dtype)
+                w_bad = torch.randn(w_shape, device=device, dtype=param_dtype)
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"Input type .* and weight type .* should be the same",
+                ):
+                    conv_fn(x, w_bad)
+
+                w_ok = torch.randn(w_shape, device=device, dtype=in_dtype)
+                out_channels = (
+                    w_shape[1]
+                    if conv_fn
+                    in (F.conv_transpose1d, F.conv_transpose2d, F.conv_transpose3d)
+                    else w_shape[0]
+                )
+                b_bad = torch.randn(out_channels, device=device, dtype=param_dtype)
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"Input type .* and bias type .* should be the same",
+                ):
+                    conv_fn(x, w_ok, b_bad)
+
+        # Direct convolution_backward with empty input (N == 0 and C_in == 0).
+        for x_shape, w_shape, go_shape in [
+            ((0, 2, 3, 3), (1, 2, 3, 3), (0, 1, 1, 1)),
+            ((2, 0, 3, 3), (1, 0, 3, 3), (2, 0, 1, 1)),
+        ]:
+            for in_dtype, w_dtype in dtype_pairs:
+                x = torch.randn(x_shape, device=device, dtype=in_dtype)
+                w = torch.randn(w_shape, device=device, dtype=w_dtype)
+                go = torch.randn(go_shape, device=device, dtype=in_dtype)
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"Input type .* and weight type .* should be the same",
+                ):
+                    torch.ops.aten.convolution_backward(
+                        go,
+                        x,
+                        w,
+                        [1],
+                        [1, 1],
+                        [0, 0],
+                        [1, 1],
+                        False,
+                        [0, 0],
+                        1,
+                        [True, True, True],
+                    )
+
+        # MkldnnEmpty forward and backward checks on CPU.
+        if self.device_type == "cpu" and torch.backends.mkldnn.is_available():
+            for x_shape, w_shape, go_shape in [
+                ((0, 2, 3, 3), (1, 2, 3, 3), (0, 1, 1, 1)),
+                ((2, 0, 3, 3), (1, 0, 3, 3), (2, 0, 1, 1)),
+            ]:
+                x_mkldnn = torch.randn(
+                    x_shape, device=device, dtype=torch.float32
+                ).to_mkldnn()
+                w_ok = torch.randn(w_shape, device=device, dtype=torch.float32)
+                b_ok = torch.randn(1, device=device, dtype=torch.float32)
+                y_ok = F.conv2d(x_mkldnn, w_ok, b_ok)
+                self.assertEqual(y_ok.shape, go_shape)
+                self.assertTrue(y_ok.is_mkldnn)
+
+                for bad_dtype in (torch.bfloat16, torch.float64):
+                    w_bad = torch.randn(w_shape, device=device, dtype=bad_dtype)
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        r"Input type .* and weight type .* should be the same",
+                    ):
+                        F.conv2d(x_mkldnn, w_bad)
+
+                    b_bad = torch.randn(1, device=device, dtype=bad_dtype)
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        r"Input type .* and bias type .* should be the same",
+                    ):
+                        F.conv2d(x_mkldnn, w_ok, b_bad)
+
+                    go_mkldnn = torch.randn(
+                        go_shape, device=device, dtype=torch.float32
+                    ).to_mkldnn()
+                    with self.assertRaisesRegex(
+                        RuntimeError,
+                        r"Input type .* and weight type .* should be the same",
+                    ):
+                        torch.ops.aten.convolution_backward(
+                            go_mkldnn,
+                            x_mkldnn,
+                            w_bad,
+                            [1],
+                            [1, 1],
+                            [0, 0],
+                            [1, 1],
+                            False,
+                            [0, 0],
+                            1,
+                            [True, True, True],
+                        )
+
     @onlyAccelerator
     @skipMPS
     @largeTensorTest("12GB")

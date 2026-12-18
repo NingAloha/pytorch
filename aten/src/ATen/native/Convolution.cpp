@@ -883,7 +883,8 @@ static void check_input_same_type_as_parameters(
     const Tensor& weight,
     const Tensor& bias,
     const ConvBackend backend) {
-  if (backend == ConvBackend::Mkldnn || backend == ConvBackend::MkldnnTranspose) {
+  if (backend == ConvBackend::Mkldnn || backend == ConvBackend::MkldnnTranspose ||
+      backend == ConvBackend::MkldnnEmpty) {
     TORCH_CHECK(input.options().type_equal(weight.options())
         || (input.is_mkldnn() && weight.device().is_cpu() && weight.scalar_type() == kFloat),
         "Input type (", input.toString(), ") and weight type (", weight.toString(),
@@ -1646,6 +1647,7 @@ at::Tensor _convolution(
       break;
     case ConvBackend::Empty:
     {
+      check_input_same_type_as_parameters(input, weight, bias);
       Tensor weight_view;
       // Use permute and clone to avoid at::_unsafe_view(weight, -1) failure for non-contiguous cases where
       // view size is not compatible with input tensor's size and stride.
@@ -1715,6 +1717,7 @@ at::Tensor _convolution(
 #endif
     case ConvBackend::MkldnnEmpty:
 #if AT_MKLDNN_ENABLED()
+      check_input_same_type_as_parameters(input, weight, bias, backend);
       output = empty_mkldnn(
           calc_output_size(input, weight, params), optTypeMetaToScalarType(input.options().dtype_opt()),
           input.options().layout_opt(), input.options().device_opt(), input.options().pinned_memory_opt());
@@ -2219,6 +2222,7 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward(
       break;
     }
     case ConvBackend::Empty:
+      check_input_same_type_as_parameters(input, weight);
       if (output_mask[0]) {
         backend_grad_input = at::zeros_like(input);
       }
@@ -2231,6 +2235,7 @@ std::tuple<Tensor, Tensor, Tensor> convolution_backward(
       break;
     case ConvBackend::MkldnnEmpty:
 #if AT_MKLDNN_ENABLED()
+      check_input_same_type_as_parameters(input, weight, /*bias=*/ Tensor(), backend);
       if (output_mask[0]) {
         if (input.is_mkldnn()) {
           backend_grad_input = empty_mkldnn(input.sizes(), optTypeMetaToScalarType(input.options().dtype_opt()),
