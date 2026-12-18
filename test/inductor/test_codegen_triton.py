@@ -271,13 +271,87 @@ class TestCodegenTriton(InductorTestCase):
         self._stack.close()
         super().tearDown()
 
+    def test_cse_index_dtype_flag_mismatch_marks_body_not_reusable(self):
+        """CSE.generate returns the variable already made for the same code. When that
+        variable does not follow the index dtype but the new request does, its
+        earlier uses were never checked, so the kernel's body is marked not reusable
+        for the int64 version. The reverse case marks nothing."""
+        from torch._inductor.codegen.common import CSE
+        from torch._inductor.utils import IndentedBuffer
+
+        reasons = []
+        kernel = SimpleNamespace(
+            current_node=None,
+            create_cse_var=CSEVariable,
+            mark_body_not_reusable_for_int64=reasons.append,
+        )
+        with V.set_kernel_handler(kernel):
+            cse = CSE()
+            buf = IndentedBuffer()
+            first = cse.generate(buf, "x + 1", dtype=torch.int32)
+            again = cse.generate(
+                buf, "x + 1", dtype=torch.int32, index_dtype_derived=True
+            )
+            self.assertIs(again, first)
+            self.assertFalse(again.index_dtype_derived)
+            self.assertEqual(len(reasons), 1)
+
+            reasons.clear()
+            flagged = cse.generate(
+                buf, "y + 1", dtype=torch.int32, index_dtype_derived=True
+            )
+            self.assertIs(cse.generate(buf, "y + 1", dtype=torch.int32), flagged)
+            self.assertEqual(reasons, [])
+
+    def test_index_dtype_propagation_rules(self):
+        from torch._inductor.codegen.common import CSE, CSEProxy
+        from torch._inductor.utils import IndentedBuffer
+
+        reasons = []
+        kernel = SimpleNamespace(
+            write_index_dtype_as_placeholder=True,
+            cse=CSE(),
+            compute=IndentedBuffer(),
+            current_node=None,
+            create_cse_var=CSEVariable,
+            mark_body_not_reusable_for_int64=reasons.append,
+            record_op_trace=Mock(),
+        )
+        index = CSEVariable("idx", ValueRanges.unknown(), torch.int32, ("XBLOCK",))
+        index.index_dtype_derived = True
+        fixed = CSEVariable("fixed", ValueRanges.unknown(), torch.int32, ("XBLOCK",))
+        wide = CSEVariable("wide", ValueRanges.unknown(), torch.int64, ("XBLOCK",))
+        proxy = CSEProxy(kernel, TritonKernelOverrides)
+        with (
+            V.set_kernel_handler(kernel),
+            patch(
+                "torch._inductor.codegen.common.get_current_backend",
+                return_value="triton",
+            ),
+            patch.object(
+                self._graph,
+                "get_current_device_or_throw",
+                return_value=torch.device("cuda"),
+            ),
+        ):
+            self.assertTrue(proxy.add(index, fixed).index_dtype_derived)
+            self.assertFalse(proxy.add(index, wide).index_dtype_derived)
+            comparison = proxy.lt(index, fixed)
+            self.assertFalse(comparison.index_dtype_derived)
+            self.assertTrue(proxy.where(comparison, index, fixed).index_dtype_derived)
+            self.assertTrue(proxy.where(comparison, fixed, index).index_dtype_derived)
+            self.assertFalse(proxy.where(comparison, fixed, fixed).index_dtype_derived)
+            self.assertEqual(reasons, [])
+
     def test_tma_store_can_use_descriptor_local_int32_indexing(self):
         layout = SimpleNamespace(offset=0, stride=[512, 1])
         buffer = Mock(spec=ir.Buffer)
         buffer.get_layout.return_value = layout
         buffer.get_name.return_value = "buf0"
         buffer.has_tensor_output.return_value = True
-        kernel = SimpleNamespace(index_dtype="tl.int64", output_node=None)
+        kernel = SimpleNamespace(
+            get_index_dtype_and_disable_body_reuse=lambda: torch.int64, output_node=None
+        )
         checker = TMACompatibilityChecker(
             kernel, torch.bfloat16, for_store=True, force=False, buffer_name="buf0"
         )
@@ -314,7 +388,9 @@ class TestCodegenTriton(InductorTestCase):
     def test_tma_descriptor_local_int32_indexing_fails_closed(self):
         int32_max = torch.iinfo(torch.int32).max
         size = sympy.Symbol("s", positive=True, integer=True)
-        kernel = SimpleNamespace(index_dtype="tl.int64", output_node=None)
+        kernel = SimpleNamespace(
+            get_index_dtype_and_disable_body_reuse=lambda: torch.int64, output_node=None
+        )
 
         def can_use(
             *,
@@ -1705,7 +1781,9 @@ def helper(x):
         expr = CeilToInt(2 * FloorToInt(x))
         self.assertIs(expr.func, CeilToInt)
 
-        with V.set_kernel_handler(SimpleNamespace(index_dtype="tl.int32")):
+        with V.set_kernel_handler(
+            SimpleNamespace(index_dtype_or_placeholder="tl.int32")
+        ):
             self.assertEqual(
                 texpr(expr),
                 "triton_helpers.rounding_to_int(2*triton_helpers.rounding_to_int(x, tl.int32, 'floor'), tl.int32, 'ceil')",
