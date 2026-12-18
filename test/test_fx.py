@@ -6015,6 +6015,35 @@ graph():
         self.assertEqual(divisor_arg.target, torch.ops.aten.sym_size.int)
         self.assertIs(divisor_arg.args[0], tensor_ph)
 
+    def test_materialize_symints_nary_intermediate_meta(self):
+        """Regression test for https://github.com/pytorch/pytorch/issues/209321.
+
+        N-ary sympy expressions (such as ``a - b + 3`` inside ``Max(1, ...)``)
+        emit multiple intermediate FX nodes inside a single sympy handler. Every
+        intermediate node must carry ``meta['val']`` so outer ``sym_max`` nodes
+        do not receive ``None`` and crash with ``AssertionError``.
+        """
+        gm = self._capture_gm(lambda x: x + 1, torch.randn(8, 4))
+        tensor_placeholder = self._find_placeholder(gm, torch.Tensor)
+        h, w = tensor_placeholder.meta["example_value"].shape
+        self.assertIsInstance(h, torch.SymInt)
+        self.assertIsInstance(w, torch.SymInt)
+
+        expr_max = torch.sym_max(1, h - w + 3)
+        existing = set(gm.graph.nodes)
+        output_node = next(n for n in gm.graph.nodes if n.op == "output")
+        with gm.graph.inserting_before(output_node):
+            result = gm.graph.materialize_symints([expr_max])
+        self.assertEqual(len(result), 1)
+        self.assertIsInstance(result[0], torch.fx.Node)
+
+        new_nodes = [n for n in gm.graph.nodes if n not in existing]
+        self.assertGreaterEqual(len(new_nodes), 3)
+        for node in new_nodes:
+            self.assertIsNotNone(node.meta.get("val"))
+        self.assertEqual(result[0].meta["val"].node.expr, expr_max.node.expr)
+
+
 def run_getitem_target():
     from torch.fx._symbolic_trace import _wrapped_methods_to_patch
 

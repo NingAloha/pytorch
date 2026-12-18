@@ -2761,6 +2761,19 @@ else:
             with self.assertRaisesRegex(RuntimeError, overflow_error):
                 compiled_f(invalid)
 
+    @config.patch(freezing=True)
+    def test_freezing_conv2d_dynamic_materialize_symints(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209321.
+        def fn(x, w):
+            return torch.nn.functional.conv2d(x, w, padding=1)
+
+        x = torch.randn(2, 4, 4, 4, device=device)
+        w = torch.randn(4, 4, 3, 3, device=device)
+        with torch.no_grad():
+            expected = fn(x, w)
+            compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+            self.assertEqual(compiled(x, w), expected)
+
 
 instantiate_device_type_tests(TestInductorDynamic, globals(), allow_xpu=True)
 _copy_collection_device("TestInductorDynamic")

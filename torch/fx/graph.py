@@ -2189,9 +2189,51 @@ class Graph:
             if any(isinstance(a, Node) and "example_value" in a.meta for a in n.args):
                 n.meta["example_value"] = val
 
+        class _AnnotatingTracer(torch.fx.proxy.GraphAppendingTracer):
+            """Populate ``meta["val"]`` on every emitted node, including
+            intermediates created inside multi-step sympy handlers (e.g. n-ary
+            ``Add`` / ``Mul`` / ``Max``)."""
+
+            def create_node(
+                self,
+                kind: str,
+                target: Target,
+                args: tuple[Argument, ...],
+                kwargs: dict[str, Argument],
+                name: str | None = None,
+                type_expr: Any | None = None,
+            ) -> Node:
+                node = super().create_node(kind, target, args, kwargs, name, type_expr)
+                if not callable(target):
+                    return node
+                missing_meta = False
+
+                def _resolve_arg(n: Node) -> Any:
+                    nonlocal missing_meta
+                    val = _node_val(n)
+                    if val is None:
+                        missing_meta = True
+                    return val
+
+                fake_args = map_arg(node.args, _resolve_arg)
+                fake_kwargs = map_arg(node.kwargs, _resolve_arg)
+                if missing_meta:
+                    # Skip annotation if any input node lacks metadata; passing
+                    # None into helpers like torch.sym_max raises AssertionError.
+                    return node
+                try:
+                    _set_node_val(node, target(*fake_args, **fake_kwargs))
+                except (TypeError, ValueError, AttributeError) as e:
+                    log.debug(
+                        "materialize_symints: skipping meta annotation for %s: %s",
+                        node,
+                        e,
+                    )
+                return node
+
         # Build the symbol -> Proxy map once; shared across all inputs so common
         # sub-expressions across symints get hash-consed into single subgraphs.
-        tracer = torch.fx.proxy.GraphAppendingTracer(self)
+        tracer = _AnnotatingTracer(self)
         expr_to_proxy: dict[sympy.Expr, torch.fx.Proxy] = {}
 
         # Pass 1: walk the graph to discover producers. All backed symbols
@@ -2255,11 +2297,6 @@ class Graph:
             free_unbacked_symbols,
         )
 
-        def _arg_meta_val(a: Any) -> Any:
-            if isinstance(a, torch.fx.Node):
-                return _node_val(a)
-            return a
-
         def _sympy_interp_cached(expr: sympy.Expr) -> Any:
             # Common expressions cached in expr_to_proxy
             if expr in expr_to_proxy:
@@ -2275,23 +2312,8 @@ class Graph:
                 [_sympy_interp_cached(arg) for arg in expr.args],
                 expr,
             )
-            if not isinstance(result, torch.fx.Proxy):
-                return result
-            expr_to_proxy[expr] = result
-            node = result.node
-            target = node.target
-            if not callable(target):
-                return result
-            try:
-                fake_args = tuple(_arg_meta_val(a) for a in node.args)
-                fake_kwargs = {k: _arg_meta_val(v) for k, v in node.kwargs.items()}
-                _set_node_val(node, target(*fake_args, **fake_kwargs))
-            except (TypeError, ValueError, AttributeError) as e:
-                log.debug(
-                    "materialize_symints: skipping meta annotation for %s: %s",
-                    expr,
-                    e,
-                )
+            if isinstance(result, torch.fx.Proxy):
+                expr_to_proxy[expr] = result
             return result
 
         def _lower_symint_divisor(d: torch.SymInt) -> Node | int:
