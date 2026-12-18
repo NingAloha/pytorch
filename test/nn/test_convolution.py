@@ -4422,6 +4422,88 @@ class TestConvolutionNNCPU(NNTestCase):
                 output = m(input)
                 self.assertEqual(output, output_ng, rtol=1e-2, atol=1e-5)
 
+    @dtypes(torch.float, torch.double, torch.bfloat16)
+    def test_slow_conv2d_backward_weight_non_channels_last_input(self, device, dtype):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209571
+        # Direct _slow_conv2d_backward with NCHW/non-contiguous input and
+        # channels_last weight (both 3x3 im2col path and 1x1 fast path).
+        for kernel_size, padding in [((3, 3), (1, 1)), ((1, 1), (0, 0))]:
+            x_nchw = torch.randn(2, 3, 4, 4, dtype=dtype, device=device)
+            w_cl = torch.randn(
+                2, 3, kernel_size[0], kernel_size[1], dtype=dtype, device=device
+            ).to(memory_format=torch.channels_last)
+            grad_out = torch.randn(2, 2, 4, 4, dtype=dtype, device=device)
+
+            gi_ref, gw_ref, _ = torch.ops.aten._slow_conv2d_backward(
+                grad_out,
+                x_nchw.to(memory_format=torch.channels_last),
+                w_cl,
+                list(kernel_size),
+                [1, 1],
+                list(padding),
+                [True, True, False],
+            )
+            gi, gw, _ = torch.ops.aten._slow_conv2d_backward(
+                grad_out,
+                x_nchw,
+                w_cl,
+                list(kernel_size),
+                [1, 1],
+                list(padding),
+                [True, True, False],
+            )
+            self.assertEqual(gi, gi_ref)
+            self.assertEqual(gw, gw_ref)
+
+            # Non-contiguous input with contiguous weight (use_channels_last=False).
+            x_noncontig = torch.randn(2, 3, 4, 4, dtype=dtype, device=device).transpose(
+                2, 3
+            )
+            w_contig = w_cl.contiguous()
+            gi_nc_ref, gw_nc_ref, _ = torch.ops.aten._slow_conv2d_backward(
+                grad_out,
+                x_noncontig.contiguous(),
+                w_contig,
+                list(kernel_size),
+                [1, 1],
+                list(padding),
+                [True, True, False],
+            )
+            gi_nc, gw_nc, _ = torch.ops.aten._slow_conv2d_backward(
+                grad_out,
+                x_noncontig,
+                w_contig,
+                list(kernel_size),
+                [1, 1],
+                list(padding),
+                [True, True, False],
+            )
+            self.assertEqual(gi_nc, gi_nc_ref)
+            self.assertEqual(gw_nc, gw_nc_ref)
+
+        # Public F.conv2d repro with groups > 1 and transposed channels_last input.
+        x_base = torch.randn(1, 6, 8, 1, dtype=dtype, device=device).to(
+            memory_format=torch.channels_last
+        )
+        w_base = torch.randn(2, 3, 3, 3, dtype=dtype, device=device).to(
+            memory_format=torch.channels_last
+        )
+        with torch.backends.mkldnn.flags(enabled=False):
+            x_cl = x_base.detach().clone().requires_grad_(True)
+            w_cl = w_base.detach().clone().requires_grad_(True)
+            y_cl = F.conv2d(x_cl.transpose(2, 3), w_cl, padding=1, groups=2)
+            grad_out = torch.randn_like(y_cl)
+            y_cl.backward(grad_out)
+
+            x_ref = x_base.detach().clone().contiguous().requires_grad_(True)
+            w_ref = w_base.detach().clone().contiguous().requires_grad_(True)
+            y_ref = F.conv2d(x_ref.transpose(2, 3), w_ref, padding=1, groups=2)
+            y_ref.backward(grad_out.contiguous())
+
+            self.assertEqual(y_cl, y_ref)
+            self.assertEqual(x_cl.grad, x_ref.grad)
+            self.assertEqual(w_cl.grad, w_ref.grad)
+
 
 class TestConvolutionNNCUDA(NNTestCase):
     """CUDA/cuDNN-specific convolution tests."""
