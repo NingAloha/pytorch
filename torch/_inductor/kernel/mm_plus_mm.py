@@ -40,6 +40,19 @@ mm_plus_mm_template = TritonTemplate(
 )
 
 
+def _layouts_equal(layout1, layout2) -> bool:
+    return (
+        layout1.device == layout2.device
+        and layout1.dtype == layout2.dtype
+        and layout1.is_pinned == layout2.is_pinned
+        and V.graph.sizevars.statically_known_list_equals(layout1.size, layout2.size)
+        and V.graph.sizevars.statically_known_list_equals(
+            layout1.stride, layout2.stride
+        )
+        and V.graph.sizevars.statically_known_equals(layout1.offset, layout2.offset)
+    )
+
+
 def tuned_mm_plus_mm(mat1, mat2, mat3, mat4, *, layout=None):
     """
     Computes mm(mat1, mat2) + mm(mat3, mat4)
@@ -52,6 +65,8 @@ def tuned_mm_plus_mm(mat1, mat2, mat3, mat4, *, layout=None):
     if (
         m1 * n1 == 0
         or m2 * n2 == 0
+        or layout1.device != layout2.device
+        or layout1.dtype != layout2.dtype
         or not V.graph.sizevars.statically_known_list_equals(
             mat1.get_size(), mat3.get_size()
         )
@@ -70,7 +85,7 @@ def tuned_mm_plus_mm(mat1, mat2, mat3, mat4, *, layout=None):
     # Note: This is a special case with 4 matrices, but we use the first pair for M, N, K extraction
     kernel_inputs = MMKernelInputs([mat1, mat2, mat3, mat4], mat1_idx=0, mat2_idx=1)
 
-    if layout1 != layout2:
+    if not _layouts_equal(layout1, layout2):
         raise AssertionError("layout1 and layout2 must be equal")
     # options to tune from
     choices: list[ChoiceCaller] = []

@@ -2761,6 +2761,22 @@ else:
             with self.assertRaisesRegex(RuntimeError, overflow_error):
                 compiled_f(invalid)
 
+    @config.patch(max_autotune=True)
+    def test_mm_plus_mm_symbolic_layout_equal(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209570.
+        # Strided slicing produces symbolically equal output shapes with
+        # distinct SymPy ASTs (`s0` vs `(s1 + 1)//2`), which should pass
+        # symbolic layout equality in `tuned_mm_plus_mm` and remain fusible.
+        def fn(x, y):
+            a = x[:, 0::2]
+            return torch.mm(a, y) + torch.mm(y, a)
+
+        x = torch.randn(3, 5, device=device)
+        y = torch.randn(3, 3, device=device)
+        expected = fn(x, y)
+        compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+        self.assertEqual(compiled(x, y), expected)
+
 
 instantiate_device_type_tests(TestInductorDynamic, globals(), allow_xpu=True)
 _copy_collection_device("TestInductorDynamic")
