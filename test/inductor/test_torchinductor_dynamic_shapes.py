@@ -2436,6 +2436,35 @@ else:
             self.assertEqual(compiled(grad_output, x), fn(grad_output, x))
             self.assertEqual(counter.frame_count, expected_frames)
 
+    def test_adaptive_avg_pool2d_backward_symbolic_divisor(self, device):
+        # Regression test for https://github.com/pytorch/pytorch/issues/209569.
+        # Strided slices produce symbolic spatial sizes whose value range forces
+        # `statically_known_multiple_of(pooled_dim, dim)` to be True while `dim`
+        # remains a SymPy expression, so window-size division must use FloorDiv
+        # rather than Python `//` (which produces `Pow(dim, -1)`).
+        cases = (
+            lambda x: torch.nn.functional.adaptive_avg_pool2d(
+                x[:, :, 0::3, 0::3], (2, 2)
+            ),
+            lambda x: torch.nn.functional.adaptive_avg_pool2d(x[:, :, 0::3, :], (2, 2)),
+            lambda x: torch.nn.functional.adaptive_avg_pool2d(x[:, :, :, 0::3], (2, 2)),
+        )
+        for fn in cases:
+            torch._dynamo.reset()
+            base = torch.randn(2, 2, 3, 3, device=device)
+
+            x_eager = base.clone().requires_grad_(True)
+            out_eager = fn(x_eager)
+            out_eager.sum().backward()
+
+            x_compiled = base.clone().requires_grad_(True)
+            compiled = torch.compile(fn, fullgraph=True, dynamic=True)
+            out_compiled = compiled(x_compiled)
+            out_compiled.sum().backward()
+
+            self.assertEqual(out_compiled, out_eager)
+            self.assertEqual(x_compiled.grad, x_eager.grad)
+
     @torch._dynamo.config.patch(specialize_float=False, capture_scalar_outputs=True)
     def test_unspecialized_float_operations(self, device):
         operations = {
